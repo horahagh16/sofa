@@ -13,6 +13,7 @@ This is the working version of the `Watch Together v3` design in `../project/`. 
   - **Have everyone open their own copy.** Only the file name is shared.
 
   Anyone can also switch to their own file or link at any time.
+- **Subtitles**: anyone can add an `.srt` or `.vtt` file from the subtitles button in the player. It is shared with everyone in the room and kept in memory until the movie changes or the room closes. Files saved as Windows-1256, as many Persian and Arabic subtitles are, are decoded automatically. Each person can hide the subtitles or shift them by 0.5 s steps for themselves. Subtitles built into `.mkv` files can't be read by browsers.
 - **Playback**: each browser loads the movie URL itself. Only the person in control sends play, pause and seek, plus a sync heartbeat every 4 seconds. The other players correct themselves when they drift more than 0.75 seconds. If a browser blocks autoplay, the viewer sees a "Tap to catch up" button.
 
 ## Run locally

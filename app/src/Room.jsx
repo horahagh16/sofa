@@ -1,9 +1,10 @@
-import { useEffect, useReducer, useRef, useState } from 'react';
+import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { PeerMesh } from './peers.js';
+import { toVtt } from './subs.js';
 import { SelfVideo, StreamAudio, StreamVideo } from './media.jsx';
 import {
   CamIcon, ChatIcon, CloseIcon, CopyIcon, FullscreenIcon, HandIcon, HangUpIcon, LayoutIcon,
-  FolderIcon, LinkIcon, MicIcon, MutedBadgeIcon, PauseIcon, PeopleIcon, PlayIcon, SendIcon, SmileIcon
+  CaptionsIcon, FolderIcon, LinkIcon, MicIcon, MutedBadgeIcon, PauseIcon, PeopleIcon, PlayIcon, SendIcon, SmileIcon
 } from './icons.jsx';
 
 const EMOJI = ['😂', '😮', '😍', '😱', '👏', '🔥'];
@@ -60,6 +61,13 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
   const [uploadErr, setUploadErr] = useState('');
   const uploadJob = useRef(null);
   const [peerState, setPeerState] = useState({});
+  // Room subtitles { name, vtt, by }; showing them and their delay are each person's own choice.
+  const [subs, setSubs] = useState(welcome.state.subs);
+  const [subsOn, setSubsOn] = useState(true);
+  const [subDelay, setSubDelay] = useState(0);
+  const [ccOpen, setCcOpen] = useState(false);
+  const [subsErr, setSubsErr] = useState('');
+  const trackRef = useRef(null);
   const hasRelay = welcome.iceServers.some(s => [].concat(s.urls).some(u => /^turns?:/.test(u)));
   const warnedNoRelay = useRef(false);
   const [editingUrl, setEditingUrl] = useState(false);
@@ -162,6 +170,7 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
       case 'url':
         pb.current = { playing: false, time: 0, at: Date.now() };
         setMovieState({ url: msg.url, title: msg.title, local: msg.local });
+        setSubs(null); setSubDelay(0);
         setOwn(msg.by === meId ? pendingOwn.current : null); pendingOwn.current = null;
         setPickerOpen(false); setEditingUrl(false); setVidErr(null); setVidDiag(''); setNoSound(false); setPlaying(false); setCur(0); setDur(0); setNeedsTap(false);
         if (msg.shared) {
@@ -197,6 +206,11 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
         if (msg.action === 'play') push(`${nameOf(msg.by)} played at ${fmt(msg.time)}`, true);
         else if (msg.action === 'pause') push(`${nameOf(msg.by)} paused at ${fmt(msg.time)}`, true);
         else if (msg.action === 'seek') push(`${nameOf(msg.by)} jumped to ${fmt(msg.time)}`, true);
+        break;
+      case 'subs':
+        setSubs(msg.subs); setSubsOn(true); setSubDelay(0); setSubsErr('');
+        if (msg.subs) push(msg.by === meId ? `You added subtitles “${msg.subs.name}” for everyone` : `${nameOf(msg.by)} added subtitles “${msg.subs.name}”`, true);
+        else push(`${nameOf(msg.by)} removed the subtitles`, true);
         break;
       case 'copy':
         push(`${nameOf(msg.from)} is watching their own copy`, true);
@@ -265,6 +279,39 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
   }, []);
 
   useEffect(() => { meshRef.current?.setTracks(stream); }, [stream]);
+  const subsUrl = useMemo(() => (subs ? URL.createObjectURL(new Blob([subs.vtt], { type: 'text/vtt' })) : ''), [subs]);
+  useEffect(() => () => { if (subsUrl) URL.revokeObjectURL(subsUrl); }, [subsUrl]);
+  // Cues are drawn by our own overlay (above the control bar, right-to-left aware), so the
+  // native track stays hidden. Original times are kept on each cue so the delay never compounds.
+  const [cueText, setCueText] = useState('');
+  const applySubs = () => {
+    const t = trackRef.current?.track;
+    if (!t) return;
+    t.mode = 'hidden';
+    for (const c of t.cues || []) {
+      if (c.origStart === undefined) { c.origStart = c.startTime; c.origEnd = c.endTime; }
+      const start = Math.max(0, c.origStart + subDelay);
+      if (c.startTime !== start) { c.startTime = start; c.endTime = Math.max(0, c.origEnd + subDelay); }
+    }
+    showCues();
+  };
+  const showCues = () => {
+    const t = trackRef.current?.track;
+    const text = t ? [...(t.activeCues || [])].map(c => c.text.replace(/<[^>]+>/g, '')).join('\n') : '';
+    setCueText(prev => (prev === text ? prev : text));
+  };
+  useEffect(applySubs, [subDelay, subsUrl]);
+  // React has no props for <track> load/cuechange, so listen directly.
+  const subsFns = useRef({});
+  subsFns.current = { applySubs, showCues };
+  const attachTrack = el => {
+    trackRef.current = el;
+    if (!el || el.dataset.wired) return;
+    el.dataset.wired = '1';
+    el.addEventListener('load', () => subsFns.current.applySubs());
+    el.track.addEventListener('cuechange', () => subsFns.current.showCues());
+  };
+  useEffect(() => { if (!subs) setCueText(''); }, [subs]);
   useEffect(() => () => { if (own?.file) URL.revokeObjectURL(own.src); }, [own]);
   const firstMedia = useRef(true);
   useEffect(() => {
@@ -332,6 +379,14 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
     if (uploadJob.current) uploadJob.current.cancelled = true;
     uploadJob.current = null; pendingOwn.current = null;
     sock.send({ type: 'cancelUpload' });
+  };
+  const addSubs = async e => {
+    const file = e.target.files?.[0]; e.target.value = '';
+    if (!file) return;
+    const vtt = file.size < 900 * 1024 ? toVtt(await file.arrayBuffer()) : null;
+    if (!vtt) { setSubsErr('That doesn’t look like an .srt or .vtt subtitle file (or it’s too big).'); return; }
+    setSubsErr(''); setCcOpen(false);
+    sock.send({ type: 'subs', name: file.name, vtt });
   };
   const useOwn = next => {
     setOwn(next); setPickerOpen(false); setVidErr(null); setVidDiag(''); setNoSound(false);
@@ -562,7 +617,10 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
                   onClick={togglePlay} onPlay={onPlay} onPause={onPause}
                   onTimeUpdate={e => setCur(e.target.currentTime)}
                   onPlaying={checkSound} onLoadedMetadata={onMeta} onError={onVideoError}
-                />
+                >
+                  {subsUrl && <track key={subsUrl} ref={attachTrack} kind="subtitles" label={subs.name} src={subsUrl} default />}
+                </video>
+                {subsOn && cueText && <div className="subtitle"><span dir="auto">{cueText}</span></div>}
                 {showBigPlay && (
                   <>
                     <button className="big-play" onClick={togglePlay} title={mine ? 'Play for everyone' : 'Start playback'}><PlayIcon size={32} /></button>
@@ -589,6 +647,31 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
                     </div>
                   </div>
                 )}
+                {ccOpen && (
+                  <div className="cc-menu">
+                    <div className="cc-title">Subtitles</div>
+                    {subs ? (
+                      <>
+                        <div className="cc-name" title={subs.name}>{subs.name}</div>
+                        <label className="cc-row"><input type="checkbox" checked={subsOn} onChange={e => setSubsOn(e.target.checked)} /> Show subtitles</label>
+                        <div className="cc-row">
+                          <span>Delay</span>
+                          <button onClick={() => setSubDelay(d => +(d - 0.5).toFixed(1))} title="Show earlier">−0.5s</button>
+                          <span className="cc-delay">{subDelay > 0 ? '+' : ''}{subDelay.toFixed(1)}s</span>
+                          <button onClick={() => setSubDelay(d => +(d + 0.5).toFixed(1))} title="Show later">+0.5s</button>
+                        </div>
+                        <div className="cc-actions">
+                          <label className="link-light">Replace…<input type="file" accept=".srt,.vtt" hidden onChange={addSubs} /></label>
+                          <button className="link-light" onClick={() => { sock.send({ type: 'subs', vtt: '' }); setCcOpen(false); }}>Remove for everyone</button>
+                        </div>
+                      </>
+                    ) : (
+                      <label className="file-btn"><CaptionsIcon />Add subtitles (.srt, .vtt)<input type="file" accept=".srt,.vtt" hidden onChange={addSubs} /></label>
+                    )}
+                    {subsErr && <p className="paste-err">{subsErr}</p>}
+                    <p className="cc-note">Shared with everyone in the room. Subtitles built into an .mkv can’t be shown by browsers — use a separate .srt file.</p>
+                  </div>
+                )}
                 <div className="controls">
                   <button className="icon-btn" onClick={togglePlay} disabled={!mine} title="Play / pause">
                     {playing ? <PauseIcon /> : <PlayIcon size={20} />}
@@ -596,6 +679,7 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
                   <span className="time">{fmt(cur)} / {fmt(dur)}</span>
                   <input className="scrub" type="range" min="0" max={dur || 0} step="0.1" value={cur} onChange={seek} disabled={!mine} aria-label="Seek" />
                   <span className={'chip' + (mine ? ' on' : '')}>{mine ? "You're in control" : `${nameOf(R.controller)} is in control`}</span>
+                  <button className={'icon-btn' + (subs && subsOn ? ' cc-on' : '')} onClick={() => setCcOpen(!ccOpen)} title="Subtitles"><CaptionsIcon /></button>
                   <button className="icon-btn" onClick={() => setPickerOpen(true)} title="Use my own copy"><FolderIcon /></button>
                   {iAmHost && <button className="icon-btn" onClick={changeUrl} title="Change movie"><LinkIcon /></button>}
                   <button className="icon-btn" onClick={fullscreen} title="Full screen"><FullscreenIcon /></button>

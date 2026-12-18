@@ -59,3 +59,6 @@ export const LayoutIcon = () => (
 export const FolderIcon = ({ size = 18 }) => (
   <Stroke size={size}><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></Stroke>
 );
+export const CaptionsIcon = ({ size = 18 }) => (
+  <Stroke size={size}><rect width="18" height="14" x="3" y="5" rx="2" ry="2" /><path d="M7 15h4M15 15h2M7 11h2M13 11h4" /></Stroke>
+);

@@ -99,6 +99,7 @@ function receiveChunk(req, res, id, offset) {
       room.local = false;
       room.title = u.name;
       room.url = `/media/${id}/${encodeURIComponent(u.name)}`;
+      room.subs = null;
       room.playback = { playing: false, time: 0, at: Date.now() };
       broadcast(room, { type: 'url', url: room.url, title: room.title, local: false, shared: true, by: u.owner });
     }
@@ -146,6 +147,7 @@ const roomState = room => {
   return {
     host: room.host, controller: room.controller, url: room.url, title: room.title, local: room.local,
     uploading: u && !u.done ? { name: u.name, received: u.received, size: u.size } : null,
+    subs: room.subs || null,
     members: [...room.members.values()].map(publicMember)
   };
 };
@@ -154,7 +156,7 @@ const freeDisk = () => {
   try { const s = fs.statfsSync(UPLOAD_DIR); return s.bavail * s.bsize; } catch { return Infinity; }
 };
 
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 64 * 1024 });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1024 * 1024 });
 
 wss.on('connection', ws => {
   let room = null;
@@ -234,6 +236,7 @@ wss.on('connection', ws => {
         room.local = !!msg.local;
         room.url = room.local ? '' : String(msg.url || '').trim().slice(0, 4096);
         room.title = String(msg.title || '').trim().slice(0, 200);
+        room.subs = null;
         room.playback = { playing: false, time: 0, at: Date.now() };
         broadcast(room, { type: 'url', url: room.url, title: room.title, local: room.local, by: me.id });
         break;
@@ -267,6 +270,14 @@ wss.on('connection', ws => {
         const time = Math.max(0, Number(msg.time) || 0);
         room.playback = { playing: !!msg.playing, time, at: Date.now() };
         broadcast(room, { type: 'playback', playing: room.playback.playing, time, action: msg.action, by: me.id }, me.id);
+        break;
+      }
+      case 'subs': {
+        // Subtitles are small text, kept in memory with the room and shared with everyone.
+        const vtt = String(msg.vtt || '');
+        if (vtt.length > 900 * 1024) break;
+        room.subs = vtt ? { name: String(msg.name || 'subtitles').slice(0, 200), vtt, by: me.id } : null;
+        broadcast(room, { type: 'subs', subs: room.subs, by: me.id });
         break;
       }
       case 'copy':
