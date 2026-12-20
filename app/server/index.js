@@ -139,8 +139,8 @@ const send = (ws, msg) => { if (ws.readyState === 1) ws.send(JSON.stringify(msg)
 const broadcast = (room, msg, exceptId) => { for (const m of room.members.values()) if (m.id !== exceptId) send(m.ws, msg); };
 const publicMember = m => ({ id: m.id, name: m.name, color: m.color, micOn: m.micOn, camOn: m.camOn });
 const playbackNow = room => {
-  const p = room.playback;
-  return { playing: p.playing, time: p.playing ? p.time + (Date.now() - p.at) / 1000 : p.time };
+  const p = room.playback, rate = p.rate || 1;
+  return { playing: p.playing, rate, time: p.playing ? p.time + ((Date.now() - p.at) / 1000) * rate : p.time };
 };
 const roomState = room => {
   const u = uploads.get(room.upload);
@@ -150,6 +150,10 @@ const roomState = room => {
     subs: room.subs || null,
     members: [...room.members.values()].map(publicMember)
   };
+};
+
+const unsubscribe = (sender, id) => {
+  if (sender.relaySubs.delete(id) && sender.relaySubs.size === 0) send(sender.ws, { type: 'relayStop' });
 };
 
 const freeDisk = () => {
@@ -167,6 +171,7 @@ wss.on('connection', ws => {
   const leave = () => {
     if (!room || !me) return;
     room.members.delete(me.id);
+    for (const m of room.members.values()) unsubscribe(m, me.id);
     const u = uploads.get(room.upload);
     if (room.members.size === 0) {
       if (room.upload) removeUpload(room.upload);
@@ -183,7 +188,18 @@ wss.on('connection', ws => {
     room = null;
   };
 
-  ws.on('message', raw => {
+  // Relayed camera/mic pieces: forward to everyone who asked for this person's media.
+  const relay = raw => {
+    if (!room || !me || !me.relaySubs.size || raw.length < 2 || raw.length > 512 * 1024) return;
+    const frame = Buffer.concat([raw.subarray(0, 1), Buffer.from(me.id), raw.subarray(1)]);
+    for (const id of me.relaySubs) {
+      const m = room.members.get(id);
+      if (m && m.ws.readyState === 1) m.ws.send(frame, { binary: true });
+    }
+  };
+
+  ws.on('message', (raw, isBinary) => {
+    if (isBinary) { relay(raw); return; }
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
     if (!msg || typeof msg.type !== 'string') return;
@@ -200,7 +216,7 @@ wss.on('connection', ws => {
         rooms.set(code, r);
       }
       room = r;
-      me = { id: randomUUID(), name, ws, color: COLORS[r.colorIdx++ % COLORS.length], micOn: !!msg.micOn, camOn: !!msg.camOn };
+      me = { id: randomUUID(), name, ws, color: COLORS[r.colorIdx++ % COLORS.length], micOn: !!msg.micOn, camOn: !!msg.camOn, relaySubs: new Set() };
       const created = r.members.size === 0;
       if (created) { r.host = me.id; r.controller = me.id; }
       r.members.set(me.id, me);
@@ -268,8 +284,9 @@ wss.on('connection', ws => {
       case 'playback': {
         if (!isController) break;
         const time = Math.max(0, Number(msg.time) || 0);
-        room.playback = { playing: !!msg.playing, time, at: Date.now() };
-        broadcast(room, { type: 'playback', playing: room.playback.playing, time, action: msg.action, by: me.id }, me.id);
+        const rate = Math.min(4, Math.max(0.25, Number(msg.rate) || 1));
+        room.playback = { playing: !!msg.playing, time, rate, at: Date.now() };
+        broadcast(room, { type: 'playback', playing: room.playback.playing, time, rate, action: msg.action, by: me.id }, me.id);
         break;
       }
       case 'subs': {
@@ -278,6 +295,14 @@ wss.on('connection', ws => {
         if (vtt.length > 900 * 1024) break;
         room.subs = vtt ? { name: String(msg.name || 'subtitles').slice(0, 200), vtt, by: me.id } : null;
         broadcast(room, { type: 'subs', subs: room.subs, by: me.id });
+        break;
+      }
+      case 'relayWant': {
+        // Direct connection to `from` failed: ask them to send their camera/mic through here.
+        const sender = room.members.get(msg.from);
+        if (!sender || sender.id === me.id || sender.relaySubs.has(me.id)) break;
+        sender.relaySubs.add(me.id);
+        send(sender.ws, { type: sender.relaySubs.size === 1 ? 'relayStart' : 'relayRestart' });
         break;
       }
       case 'copy':

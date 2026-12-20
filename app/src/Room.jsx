@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { PeerMesh } from './peers.js';
-import { toVtt } from './subs.js';
+import { RelayPlayer, RelaySender, parseRelayFrame } from './relay.js';
+import { cueAt, parseVtt, toVtt } from './subs.js';
 import { SelfVideo, StreamAudio, StreamVideo } from './media.jsx';
 import {
   CamIcon, ChatIcon, CloseIcon, CopyIcon, FullscreenIcon, HandIcon, HangUpIcon, LayoutIcon,
@@ -67,9 +68,13 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
   const [subDelay, setSubDelay] = useState(0);
   const [ccOpen, setCcOpen] = useState(false);
   const [subsErr, setSubsErr] = useState('');
-  const trackRef = useRef(null);
-  const hasRelay = welcome.iceServers.some(s => [].concat(s.urls).some(u => /^turns?:/.test(u)));
-  const warnedNoRelay = useRef(false);
+  // People whose camera/mic we get through the server because a direct connection failed.
+  const [relayed, setRelayed] = useState({});
+  const [relayUrls, setRelayUrls] = useState({});
+  const relayPlayers = useRef(new Map());
+  const relaySender = useRef(null);
+  const relayTimers = useRef(new Map());
+  const forceRelay = new URLSearchParams(location.search).has('relay');
   const [editingUrl, setEditingUrl] = useState(false);
   const [urlInput, setUrlInput] = useState('');
   const [vidErr, setVidErr] = useState(null);
@@ -112,11 +117,15 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
 
   // Play/pause events we caused ourselves while lining up with the room; they must not be re-shared.
   const quiet = useRef(false);
+  const quietRate = useRef(false);
+  const [rate, setRateState] = useState(welcome.playback.rate || 1);
+  const [speedOpen, setSpeedOpen] = useState(false);
   const applyShared = force => {
     const v = videoRef.current;
     if (!v || (iControl() && !force) || v.readyState < 1) return;
-    const p = pb.current;
-    const target = p.time + (p.playing ? (Date.now() - p.at) / 1000 : 0);
+    const p = pb.current, rate = p.rate || 1;
+    if (v.playbackRate !== rate) { quietRate.current = true; v.playbackRate = rate; }
+    const target = p.time + (p.playing ? ((Date.now() - p.at) / 1000) * rate : 0);
     if (Math.abs(v.currentTime - target) > DRIFT_S) v.currentTime = target;
     if (p.playing && v.paused) {
       quiet.current = true;
@@ -129,8 +138,8 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
     const v = videoRef.current;
     if (!v || !iControl()) return;
     const t = time ?? v.currentTime;
-    pb.current = { playing: !v.paused, time: t, at: Date.now() };
-    sock.send({ type: 'playback', playing: !v.paused, time: t, action });
+    pb.current = { playing: !v.paused, time: t, rate: v.playbackRate, at: Date.now() };
+    sock.send({ type: 'playback', playing: !v.paused, time: t, rate: v.playbackRate, action });
   };
 
   const handle = msg => {
@@ -145,6 +154,10 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
         R.members.delete(msg.id);
         R.host = msg.state.host; R.controller = msg.state.controller;
         meshRef.current?.drop(msg.id);
+        relayPlayers.current.get(msg.id)?.close(); relayPlayers.current.delete(msg.id);
+        clearTimeout(relayTimers.current.get(msg.id)); relayTimers.current.delete(msg.id);
+        setRelayed(r => { const n = { ...r }; delete n[msg.id]; return n; });
+        setRelayUrls(r => { const n = { ...r }; delete n[msg.id]; return n; });
         setRequests(r => r.filter(x => x !== msg.id));
         push(`${nameOf(msg.id)} left`, true);
         if (wasHost !== R.host) {
@@ -168,7 +181,7 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
         break;
       }
       case 'url':
-        pb.current = { playing: false, time: 0, at: Date.now() };
+        pb.current = { playing: false, time: 0, rate: 1, at: Date.now() };
         setMovieState({ url: msg.url, title: msg.title, local: msg.local });
         setSubs(null); setSubDelay(0);
         setOwn(msg.by === meId ? pendingOwn.current : null); pendingOwn.current = null;
@@ -201,11 +214,12 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
         }
         break;
       case 'playback':
-        pb.current = { playing: msg.playing, time: msg.time, at: Date.now() };
+        pb.current = { playing: msg.playing, time: msg.time, rate: msg.rate, at: Date.now() };
         applyShared();
         if (msg.action === 'play') push(`${nameOf(msg.by)} played at ${fmt(msg.time)}`, true);
         else if (msg.action === 'pause') push(`${nameOf(msg.by)} paused at ${fmt(msg.time)}`, true);
         else if (msg.action === 'seek') push(`${nameOf(msg.by)} jumped to ${fmt(msg.time)}`, true);
+        else if (msg.action === 'rate') push(`${nameOf(msg.by)} set the speed to ${msg.rate}×`, true);
         break;
       case 'subs':
         setSubs(msg.subs); setSubsOn(true); setSubDelay(0); setSubsErr('');
@@ -233,6 +247,15 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
         if (R.controller !== meId) applyShared();
         break;
       }
+      case 'relayStart':
+        relaySender.current?.start();
+        break;
+      case 'relayRestart':
+        relaySender.current?.start(); relaySender.current?.restart();
+        break;
+      case 'relayStop':
+        relaySender.current?.stop();
+        break;
       case 'signal':
         meshRef.current?.handle(msg.from, msg.data);
         break;
@@ -254,14 +277,22 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
       },
       onState: (id, st) => {
         setPeerState(r => ({ ...r, [id]: st }));
-        if (st === 'failed' && !hasRelay && !warnedNoRelay.current) {
-          warnedNoRelay.current = true;
-          push(`Couldn't connect cameras and mics with ${nameOf(id)}. Your networks block direct connections — the room needs a relay (TURN) server.`, true);
-        }
       }
     });
     meshRef.current = mesh;
-    sock.listen(m => handleRef.current(m), () => { mesh.close(); onLeft('lost'); });
+    const sender = new RelaySender(d => sock.sendBinary(d));
+    sender.setStream(stream);
+    relaySender.current = sender;
+    const onBinary = buf => {
+      const { flag, from, payload } = parseRelayFrame(buf);
+      let player = relayPlayers.current.get(from);
+      if (!player) {
+        player = new RelayPlayer(url => setRelayUrls(r => ({ ...r, [from]: url })));
+        relayPlayers.current.set(from, player);
+      }
+      player.push(flag, payload);
+    };
+    sock.listen(m => handleRef.current(m), () => { mesh.close(); sender.stop(); onLeft('lost'); }, onBinary);
     for (const m of welcome.state.members) if (m.id !== meId) mesh.connect(m.id);
 
     const clockTimer = setInterval(() => setClock(now()), 15000);
@@ -273,45 +304,49 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
       clearInterval(clockTimer); clearInterval(beat); clearTimeout(seekTimer.current);
       timers.current.forEach(clearTimeout);
       mesh.close();
+      sender.stop();
+      relayPlayers.current.forEach(p => p.close());
+      relayTimers.current.forEach(clearTimeout);
       sock.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  useEffect(() => { meshRef.current?.setTracks(stream); }, [stream]);
-  const subsUrl = useMemo(() => (subs ? URL.createObjectURL(new Blob([subs.vtt], { type: 'text/vtt' })) : ''), [subs]);
-  useEffect(() => () => { if (subsUrl) URL.revokeObjectURL(subsUrl); }, [subsUrl]);
-  // Cues are drawn by our own overlay (above the control bar, right-to-left aware), so the
-  // native track stays hidden. Original times are kept on each cue so the delay never compounds.
-  const [cueText, setCueText] = useState('');
-  const applySubs = () => {
-    const t = trackRef.current?.track;
-    if (!t) return;
-    t.mode = 'hidden';
-    for (const c of t.cues || []) {
-      if (c.origStart === undefined) { c.origStart = c.startTime; c.origEnd = c.endTime; }
-      const start = Math.max(0, c.origStart + subDelay);
-      if (c.startTime !== start) { c.startTime = start; c.endTime = Math.max(0, c.origEnd + subDelay); }
+  useEffect(() => { meshRef.current?.setTracks(stream); relaySender.current?.setStream(stream); }, [stream]);
+  // Fall back to the server relay for anyone we can't reach directly within 8 seconds.
+  const requestRelay = id => {
+    if (relayed[id]) return;
+    setRelayed(r => ({ ...r, [id]: true }));
+    sock.send({ type: 'relayWant', from: id });
+  };
+  useEffect(() => {
+    const timers = relayTimers.current;
+    for (const p of [...R.members.values()]) {
+      if (p.id === meId || relayed[p.id]) continue;
+      const st = peerState[p.id];
+      if (forceRelay || st === 'failed') { requestRelay(p.id); continue; }
+      if (st === 'connected') { clearTimeout(timers.get(p.id)); timers.delete(p.id); continue; }
+      if (!timers.has(p.id)) timers.set(p.id, setTimeout(() => { timers.delete(p.id); requestRelayRef.current(p.id); }, 8000));
     }
-    showCues();
-  };
-  const showCues = () => {
-    const t = trackRef.current?.track;
-    const text = t ? [...(t.activeCues || [])].map(c => c.text.replace(/<[^>]+>/g, '')).join('\n') : '';
-    setCueText(prev => (prev === text ? prev : text));
-  };
-  useEffect(applySubs, [subDelay, subsUrl]);
-  // React has no props for <track> load/cuechange, so listen directly.
-  const subsFns = useRef({});
-  subsFns.current = { applySubs, showCues };
-  const attachTrack = el => {
-    trackRef.current = el;
-    if (!el || el.dataset.wired) return;
-    el.dataset.wired = '1';
-    el.addEventListener('load', () => subsFns.current.applySubs());
-    el.track.addEventListener('cuechange', () => subsFns.current.showCues());
-  };
-  useEffect(() => { if (!subs) setCueText(''); }, [subs]);
+  });
+  const requestRelayRef = useRef(requestRelay);
+  requestRelayRef.current = id => { if (peerState[id] !== 'connected') requestRelay(id); };
+  // Subtitles are timed against the video ourselves: the current line is looked up from the
+  // video's time minus this person's delay, so changing the delay never touches the cues.
+  const cues = useMemo(() => (subs ? parseVtt(subs.vtt) : []), [subs]);
+  const [cueText, setCueText] = useState('');
+  useEffect(() => {
+    if (!cues.length || !subsOn) { setCueText(''); return; }
+    let raf;
+    const tick = () => {
+      const v = videoRef.current;
+      const text = v ? cueAt(cues, v.currentTime - subDelay) : '';
+      setCueText(prev => (prev === text ? prev : text));
+      raf = requestAnimationFrame(tick);
+    };
+    tick();
+    return () => cancelAnimationFrame(raf);
+  }, [cues, subDelay, subsOn]);
   useEffect(() => () => { if (own?.file) URL.revokeObjectURL(own.src); }, [own]);
   const firstMedia = useRef(true);
   useEffect(() => {
@@ -420,6 +455,20 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
     if (!iControl()) return;
     push(`You paused at ${fmt(videoRef.current?.currentTime)}`, true);
     share('pause');
+  };
+  // Speed is part of the shared playback state, so only the person in control can change it.
+  const onRateChange = e => {
+    const r = e.target.playbackRate;
+    setRateState(r);
+    if (quietRate.current) { quietRate.current = false; return; }
+    if (!iControl()) return;
+    push(`You set the speed to ${r}× for everyone`, true);
+    share('rate');
+  };
+  const setSpeed = r => {
+    setSpeedOpen(false);
+    const v = videoRef.current;
+    if (v && mine && v.playbackRate !== r) v.playbackRate = r;
   };
   const seek = e => {
     if (!mine) return;
@@ -536,13 +585,16 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
       </div>
       {others.map(p => (
         <div className="tile" key={p.id}>
-          {p.camOn && remoteStreams[p.id]
-            ? <StreamVideo stream={remoteStreams[p.id]} />
-            : <span className="avatar tile-avatar" style={{ background: p.color }}>{(p.name[0] || '?').toUpperCase()}</span>}
+          {relayed[p.id] && relayUrls[p.id] && (
+            // Kept mounted while the camera is off so their voice keeps playing.
+            <RelayVideo url={relayUrls[p.id]} player={relayPlayers.current.get(p.id)} hidden={!p.camOn} />
+          )}
+          {!relayed[p.id] && p.camOn && remoteStreams[p.id] && <StreamVideo stream={remoteStreams[p.id]} />}
+          {!(p.camOn && (relayed[p.id] ? relayUrls[p.id] : remoteStreams[p.id])) && <span className="avatar tile-avatar" style={{ background: p.color }}>{(p.name[0] || '?').toUpperCase()}</span>}
           <span className="tile-name">{p.name}{suffix(p.id)}</span>
-          {peerState[p.id] === 'failed' && <span className="tile-status bad">Can't connect video</span>}
-          {(peerState[p.id] === 'connecting' || peerState[p.id] === 'new') && <span className="tile-status">Connecting…</span>}
-          {peerState[p.id] === 'disconnected' && <span className="tile-status">Reconnecting…</span>}
+          {relayed[p.id]
+            ? <span className="tile-status">Via server</span>
+            : (peerState[p.id] === 'connecting' || peerState[p.id] === 'new' || peerState[p.id] === 'failed') && <span className="tile-status">Connecting…</span>}
           {!p.micOn && <span className="tile-muted"><MutedBadgeIcon /></span>}
         </div>
       ))}
@@ -551,7 +603,7 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
 
   return (
     <div className="room">
-      {others.map(p => remoteStreams[p.id] && <StreamAudio key={p.id} stream={remoteStreams[p.id]} />)}
+      {others.map(p => !relayed[p.id] && remoteStreams[p.id] && <StreamAudio key={p.id} stream={remoteStreams[p.id]} />)}
       <div className="stage">
         <div className="stage-main">
           <div className="player" ref={playerRef}>
@@ -616,9 +668,8 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
                   key={src} ref={videoRef} className="movie" src={src} playsInline preload="auto"
                   onClick={togglePlay} onPlay={onPlay} onPause={onPause}
                   onTimeUpdate={e => setCur(e.target.currentTime)}
-                  onPlaying={checkSound} onLoadedMetadata={onMeta} onError={onVideoError}
+                  onPlaying={checkSound} onLoadedMetadata={onMeta} onError={onVideoError} onRateChange={onRateChange}
                 >
-                  {subsUrl && <track key={subsUrl} ref={attachTrack} kind="subtitles" label={subs.name} src={subsUrl} default />}
                 </video>
                 {subsOn && cueText && <div className="subtitle"><span dir="auto">{cueText}</span></div>}
                 {showBigPlay && (
@@ -645,6 +696,14 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
                       <button className="btn-light" onClick={() => setPickerOpen(true)}>Use my own copy</button>
                       {iAmHost && !movie.local && <button className="btn-ghost-light" onClick={changeUrl}>Try another link</button>}
                     </div>
+                  </div>
+                )}
+                {speedOpen && mine && (
+                  <div className="speed-menu">
+                    <div className="cc-title">Speed for everyone</div>
+                    {[0.5, 0.75, 1, 1.25, 1.5, 2].map(r => (
+                      <button key={r} className={r === rate ? 'on' : ''} onClick={() => setSpeed(r)}>{r === 1 ? 'Normal' : `${r}×`}</button>
+                    ))}
                   </div>
                 )}
                 {ccOpen && (
@@ -679,6 +738,7 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
                   <span className="time">{fmt(cur)} / {fmt(dur)}</span>
                   <input className="scrub" type="range" min="0" max={dur || 0} step="0.1" value={cur} onChange={seek} disabled={!mine} aria-label="Seek" />
                   <span className={'chip' + (mine ? ' on' : '')}>{mine ? "You're in control" : `${nameOf(R.controller)} is in control`}</span>
+                  <button className="speed-btn" onClick={() => setSpeedOpen(!speedOpen)} disabled={!mine} title={mine ? 'Playback speed (for everyone)' : `Speed is set by ${nameOf(R.controller)}`}>{rate}×</button>
                   <button className={'icon-btn' + (subs && subsOn ? ' cc-on' : '')} onClick={() => setCcOpen(!ccOpen)} title="Subtitles"><CaptionsIcon /></button>
                   <button className="icon-btn" onClick={() => setPickerOpen(true)} title="Use my own copy"><FolderIcon /></button>
                   {iAmHost && <button className="icon-btn" onClick={changeUrl} title="Change movie"><LinkIcon /></button>}
@@ -800,4 +860,9 @@ export default function Room({ session, code, name, initial, stream, camOn, micO
       </div>
     </div>
   );
+}
+
+function RelayVideo({ url, player, hidden }) {
+  const attach = el => { if (player) player.el = el; };
+  return <video ref={attach} src={url} autoPlay playsInline style={hidden ? { opacity: 0 } : undefined} />;
 }

@@ -13,7 +13,9 @@ This is the working version of the `Watch Together v3` design in `../project/`. 
   - **Have everyone open their own copy.** Only the file name is shared.
 
   Anyone can also switch to their own file or link at any time.
-- **Subtitles**: anyone can add an `.srt` or `.vtt` file from the subtitles button in the player. It is shared with everyone in the room and kept in memory until the movie changes or the room closes. Files saved as Windows-1256, as many Persian and Arabic subtitles are, are decoded automatically. Each person can hide the subtitles or shift them by 0.5 s steps for themselves. Subtitles built into `.mkv` files can't be read by browsers.
+- **Subtitles**: anyone can add an `.srt` or `.vtt` file from the subtitles button in the player. It is shared with everyone in the room and kept in memory until the movie changes or the room closes. Files saved as Windows-1256, as many Persian and Arabic subtitles are, are decoded automatically. Each person can hide the subtitles or shift them by 0.5 s steps for themselves. The app times the lines against the video itself, so changing the delay never changes the file. Subtitles built into `.mkv` files can't be read by browsers.
+- **Camera fallback through the server**: if two browsers can't connect directly within 8 seconds, each one records its camera and mic in small WebM pieces (about 280 kbit/s). It sends them over the room's WebSocket, and the server forwards them only to whoever asked. The tile then shows "Via server". This works wherever the site itself loads, with no TURN server needed. It does use the server's bandwidth: about 125 MB per person, per viewer, per hour. Add `?relay=1` to the page address to force it.
+- **Speed**: whoever is in control can set the speed (0.5×–2×) for everyone. It is part of the shared playback state, so people joining late get it too.
 - **Playback**: each browser loads the movie URL itself. Only the person in control sends play, pause and seek, plus a sync heartbeat every 4 seconds. The other players correct themselves when they drift more than 0.75 seconds. If a browser blocks autoplay, the viewer sees a "Tap to catch up" button.
 
 ## Run locally

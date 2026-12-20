@@ -96,6 +96,14 @@ button:disabled { cursor: default; }
 .tile-status.bad { background: rgba(229, 72, 77, .9); color: #fff; }
 .subtitle { position: absolute; left: 24px; right: 24px; bottom: 84px; display: flex; justify-content: center; pointer-events: none; }
 .subtitle span { padding: 4px 12px; border-radius: 6px; background: rgba(0, 0, 0, .65); color: #fff; font-family: 'Figtree', Tahoma, 'Segoe UI', system-ui, sans-serif; font-size: clamp(16px, 2.4vw, 32px); line-height: 1.4; text-align: center; white-space: pre-line; text-shadow: 0 1px 2px #000; unicode-bidi: plaintext; }
+.speed-btn { flex: none; min-width: 48px; height: 32px; padding: 0 10px; border: 1px solid #4a4c52; border-radius: 999px; background: transparent; color: #fff; font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.speed-btn:hover:not(:disabled) { background: rgba(255, 255, 255, .12); }
+.speed-btn:disabled { opacity: .5; }
+.speed-menu { position: absolute; right: 12px; bottom: 76px; display: flex; flex-direction: column; gap: 2px; min-width: 180px; padding: 12px; border-radius: 14px; background: #2d2e33; color: #eceef2; box-shadow: 0 8px 24px rgba(0, 0, 0, .4); z-index: 4; }
+.speed-menu .cc-title { padding: 0 8px 6px; }
+.speed-menu button { height: 36px; padding: 0 12px; border: 0; border-radius: 8px; background: transparent; color: #eceef2; text-align: left; font-size: 14px; }
+.speed-menu button:hover { background: #3a3b40; }
+.speed-menu button.on { background: #8fb6ff; color: #0b1d3a; font-weight: 600; }
 .icon-btn.cc-on { color: #8fb6ff; }
 .cc-menu { position: absolute; right: 12px; bottom: 76px; width: min(320px, calc(100% - 24px)); display: flex; flex-direction: column; gap: 10px; padding: 16px; border-radius: 14px; background: #2d2e33; color: #eceef2; box-shadow: 0 8px 24px rgba(0, 0, 0, .4); z-index: 4; font-size: 14px; }
 .cc-title { font-weight: 600; font-size: 15px; }
